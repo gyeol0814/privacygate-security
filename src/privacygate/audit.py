@@ -8,6 +8,8 @@
 
 위변조 탐지: 파일의 각 줄에 seq(일련번호)·prev_hash(앞 줄 해시)·hash(이 줄 해시)를 붙인 해시 체인.
 한 줄이라도 고치거나 지우거나 순서를 바꾸면 verify_chain 이 그 위치를 알려 준다.
+체인을 통째로 다시 계산하는 위조는 앵커(anchor_problems: DB audit_anchors 에 추가만 되는 (seq, hash))로 찾는다.
+같은 줄은 Wazuh 로도 실시간 수집되어 별도 사본이 남는다.
 파일은 0640 으로 만든다. DB audit_log 는 앱 계정에 INSERT 만 주고, 수정·삭제는 DB 트리거가 막는다.
 """
 import hashlib
@@ -95,6 +97,48 @@ def verify_chain(lines) -> list[str]:
         prev = event.get("hash")
         seq = int(event["seq"]) if str(event.get("seq", "")).isdigit() else None
     return problems
+
+
+# ── 앵커 (체인 외부 고정) ──
+# 키 없는 해시 체인은 '한 줄을 고치고 뒤 해시를 전부 다시 계산'하면 다시 맞는다. 그래서 검사할 때마다
+# 마지막 (seq, hash) 를 고칠 수 없는 곳(DB audit_anchors, 추가만 가능)에 남기고, 다음 검사에서 예전 앵커가
+# 지금 파일의 같은 seq 줄과 같은지 본다. 앵커 이전 구간은 재계산·잘라내기·통째 교체를 숨길 수 없다.
+def chain_points(lines) -> dict[int, set[str]]:
+    """파일의 seq → hash 집합 (체인 필드 있는 줄만)."""
+    points: dict[int, set[str]] = {}
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if "hash" in event and str(event.get("seq", "")).isdigit():
+            points.setdefault(int(event["seq"]), set()).add(str(event["hash"]))
+    return points
+
+
+def anchor_problems(lines, anchors) -> list[str]:
+    """anchors: [(seq, hash), ...] (예전에 남긴 앵커). 지금 파일과 어긋나는 앵커를 문제로 돌려준다."""
+    points = chain_points(lines)
+    problems = []
+    for seq, digest in anchors:
+        seq = int(seq)
+        if seq not in points:
+            problems.append(f"앵커 seq {seq}: 파일에 그 줄이 없음 (잘라내기·통째 교체 의심)")
+        elif digest.strip() not in points[seq]:
+            problems.append(f"앵커 seq {seq}: 해시가 다름 (줄 수정 후 체인 재계산 의심)")
+    return problems
+
+
+def latest_point(lines) -> tuple[int, str] | None:
+    """앵커로 남길 마지막 (seq, hash). 체인 줄이 없으면 None."""
+    points = chain_points(lines)
+    if not points:
+        return None
+    seq = max(points)
+    return seq, sorted(points[seq])[0]
 
 
 def _tail(path: str) -> tuple[int, str]:

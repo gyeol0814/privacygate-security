@@ -1,7 +1,10 @@
 """감사 로그 해시 체인 검사 (internal-api 컨테이너 안에서 root 로 실행). audit-verify.sh 가 부른다.
 
 - /var/log/matchmaking/{internal-api,transfer-api,external-api}.json 의 체인을 검사한다 (수정·삭제·순서 변경·누락).
-- 결과를 같은 폴더의 audit-verifier.json 에 한 줄로 남긴다 → Wazuh 규칙 100160(체인 손상)·100161(파일 없음/수집 중단 의심).
+- 결과를 같은 폴더의 audit-verifier.json 에 한 줄로 남긴다 → Wazuh 규칙 100160(체인 손상)·100161(파일 없음/수집 중단 의심)·
+  100162(앵커 불일치 = 체인을 통째로 다시 계산한 위조·잘라내기).
+- 앵커: 예전 검사 때 DB audit_anchors(추가만 가능)에 남긴 (seq, hash) 가 지금 파일과 같은지 보고, 정상이면 새 앵커를 남긴다.
+  AUDIT_ANCHOR=0 이면 앵커를 쓰지 않는다. 정당한 초기화는 db_owner 로 audit_anchor_resets 에 한 줄 넣는다 (docs 참고).
 - 회원 정보는 다루지 않는다 (줄 번호·일련번호·문제 종류만 출력).
 """
 import json
@@ -10,11 +13,32 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from privacygate.audit import POLICY_VERSION, verify_chain
+from privacygate.audit import POLICY_VERSION, anchor_problems, latest_point, verify_chain
 
-DIR = "/var/log/matchmaking"
-SERVICES = ("internal-api", "transfer-api", "external-api")
+DIR = os.environ.get("AUDIT_DIR", "/var/log/matchmaking")
+import re
+# 검사 대상 (기본 세 서비스). 시나리오 E 실습은 AUDIT_FILES=lab-xxxx 로 사본만 검사한다 (사본은 Wazuh 수집 대상 아님)
+SERVICES = tuple(n for n in os.environ.get("AUDIT_FILES", "internal-api,transfer-api,external-api").split(",")
+                 if re.fullmatch(r"[a-z-]{1,26}", n))
 IDLE_HOURS = float(os.environ.get("AUDIT_IDLE_HOURS", "0"))   # 0 이면 수집 중단(오래 기록 없음) 검사 안 함
+USE_ANCHOR = os.environ.get("AUDIT_ANCHOR", "1") != "0" and bool(os.environ.get("DATABASE_URL"))
+
+
+class Anchors:
+    """DB audit_anchors 읽기·추가 (app_user: SELECT·INSERT 만, 수정·삭제는 트리거가 막음)."""
+
+    def __init__(self):
+        import psycopg
+        self.conn = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)
+
+    def load(self, file):
+        return self.conn.execute(
+            """SELECT seq, hash FROM audit_anchors a WHERE file = %s
+                 AND anchored_at > COALESCE((SELECT max(reset_at) FROM audit_anchor_resets r WHERE r.file = a.file),
+                                            '-infinity') ORDER BY seq""", (file,)).fetchall()
+
+    def add(self, file, seq, digest):
+        self.conn.execute("INSERT INTO audit_anchors (file, seq, hash) VALUES (%s, %s, %s)", (file, seq, digest))
 
 
 def emit(result, reason, target, detail=""):
@@ -30,6 +54,14 @@ def emit(result, reason, target, detail=""):
 
 
 bad = 0
+anchors = None
+if USE_ANCHOR:
+    try:
+        anchors = Anchors()
+    except Exception as exc:  # DB 장애: 체인 검사는 계속하고 앵커만 건너뛴다 (결과에 남김)
+        print(f"[앵커] DB 연결 실패 — 체인만 검사 ({type(exc).__name__})")
+        emit("error", "audit_anchor_unavailable", "audit_anchors", type(exc).__name__)
+        bad += 1
 for svc in SERVICES:
     path = os.path.join(DIR, svc + ".json")
     if not os.path.exists(path):
@@ -49,6 +81,14 @@ for svc in SERVICES:
                 stale = f"마지막 기록 {last.isoformat()}"
         except Exception:
             pass
+    old_anchors = anchors.load(svc + ".json") if anchors else []
+    moved = anchor_problems(lines, old_anchors)
+    if moved:
+        bad += 1
+        print(f"[앵커 불일치] {svc}.json — {len(moved)}건 (체인 {'손상' if problems else '정상처럼 보임 → 재계산 위조 의심'})")
+        for p in moved[:10]:
+            print("   -", p)
+        emit("error", "audit_anchor_mismatch", svc + ".json", f"{len(moved)} anchors; first: {moved[0]}")
     if problems:
         bad += 1
         print(f"[손상] {svc}.json — {len(problems)}건")
@@ -59,7 +99,14 @@ for svc in SERVICES:
         bad += 1
         print(f"[중단 의심] {svc}.json — {stale}")
         emit("error", "audit_collection_stale", svc + ".json", stale)
-    else:
-        print(f"[정상] {svc}.json — 전체 {len(lines)}줄, 체인 {chained}줄")
+    elif not moved:
+        note = ""
+        point = latest_point(lines)
+        if anchors and point and (not old_anchors or point[0] > int(old_anchors[-1][0])):
+            anchors.add(svc + ".json", point[0], point[1])
+            note = f", 앵커 seq {point[0]} 저장 (이전 앵커 {len(old_anchors)}개 일치)"
+        elif anchors:
+            note = f", 이전 앵커 {len(old_anchors)}개 일치"
+        print(f"[정상] {svc}.json — 전체 {len(lines)}줄, 체인 {chained}줄{note}")
         emit("allow", "audit_chain_ok", svc + ".json")
 sys.exit(1 if bad else 0)

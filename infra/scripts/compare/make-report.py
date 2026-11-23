@@ -68,7 +68,7 @@ def summarize(folder):
     incidents = [r for r in rows(d / 'security-incidents.csv') if r.get('kind')]
     chain = d / 'audit-chain.txt'
     text = chain.read_text(encoding='utf-8', errors='replace') if chain.exists() else ''
-    s['chain'] = ('손상 발견' if '[손상]' in text else '정상 (해시 체인 일치)' if '[정상]' in text else '검사 기록 없음')
+    s['chain'] = ('손상 발견' if '[손상]' in text else '앵커 불일치(위조 의심)' if '[앵커 불일치]' in text else '정상 (해시 체인 일치)' if '[정상]' in text else '검사 기록 없음')
     s['incidents'] = [(r['kind'], r['subject_code'], '차단' if r['blocked'] in ('t', 'true', 'True') else '통과',
                        int(r['occurrences'] or 0), bool(r['auto_locked_until'])) for r in incidents]
     s['latency'] = [x for p in sorted(d.glob('pg-evidence-latency-*.json')) for x in [load_json(p)] if x]
@@ -80,7 +80,7 @@ def summarize(folder):
 def fmt_counter(c): return ', '.join(f'{k} ×{v}' for k, v in c.items()) or '없음'
 
 
-KIND_KO = {'unauthorized_export': '권한 밖 내보내기', 'approval_mismatch': '승인 외 자료 요청', 'repeated_denials': '역할 밖 요청 반복'}
+KIND_KO = {'unauthorized_export': '권한 밖 내보내기', 'approval_mismatch': '승인 외 자료 요청', 'repeated_denials': '역할 밖 요청 반복', 'download_token_misuse': '다운로드 토큰 오용'}
 
 
 def fmt_incidents(items):

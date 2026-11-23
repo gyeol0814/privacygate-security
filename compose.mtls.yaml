@@ -1,55 +1,74 @@
-# 서비스 간 mTLS 켜기 (선택 overlay). 먼저 ./infra/scripts/mtls-certs.sh 로 인증서를 만든다.
-#   composeArgs 에 -f ../privacygate/compose.mtls.yaml 을 compose.yaml 다음(외부 overlay 뒤)에 추가 → up -d
-# - internal-api·transfer-api: HTTPS + 클라이언트 인증서 필수 (사설 CA 서명만 허용, --ssl-cert-reqs 2)
-# - 호출하는 쪽: internal-web(nginx→internal-api), internal-api→transfer-api, transfer-api→internal-api, external-api→transfer-api
-# - 서비스 토큰·사용자 토큰 검사는 그대로 (mTLS 는 연결 단계의 상호 인증을 더하는 것)
+# 서비스 간 mTLS + 호출자 고정 (선택 overlay). 먼저 ./infra/scripts/mtls-certs.sh 로 인증서를 만든다.
+#   composeArgs 에 -f ../privacygate/compose.mtls.yaml 을 마지막에 추가 → up -d
+# 연결 단계 (TLS):
+#   internal-api 는 client-ca-internal-api 가 서명한 인증서(internal-web·transfer-api)만 받는다
+#   transfer-api 는 client-ca-transfer-api 가 서명한 인증서(internal-api·external-api)만 받는다
+#   → external-api 인증서로 internal-api 에 붙거나, 서버 인증서를 클라이언트로 쓰면 핸드셰이크에서 끊긴다
+#   서버 인증서는 server-ca 로 검증하고 이름(SAN=서비스 이름)까지 맞아야 한다 → 다른 서비스가 서버인 척 못 한다
+# 앱 단계 (MTLS_PEER_POLICY): 인증서 CN 으로 경로를 나눈다 (privacygate/mtls_server.py)
+#   internal-api: /api/internal/* ← transfer-api 만,  나머지 ← internal-web 만
+#   transfer-api: /api/internal/* ← external-api 만, 나머지 ← internal-api 만
+#   어긋나면 403 + 감사 기록(reason=mtls_peer_not_allowed → Wazuh 100220)
+# 서비스 토큰(Keycloak client credentials)·사용자 토큰 검사는 그대로 이어진다 (인증서 + 토큰 두 겹).
 # 끄려면 이 파일을 composeArgs 에서 빼고 up -d (인증서 파일은 그대로 둬도 된다).
 x-mtls-client: &mtls_client
-  MTLS_CA_FILE: /run/secrets/mtls_ca
+  MTLS_CA_FILE: /run/secrets/mtls_server_ca
 
 services:
   internal-web:
     volumes:
       - ../matchmaking-internal/internal-web/nginx.mtls.conf:/etc/nginx/conf.d/default.conf:ro
-    secrets: [mtls_ca, mtls_internal_web_cert, mtls_internal_web_key]
+    secrets: [mtls_server_ca, mtls_internal_web_client_cert, mtls_internal_web_client_key]
 
   internal-api:
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
-              "--ssl-certfile", "/run/secrets/mtls_internal_api_cert", "--ssl-keyfile", "/run/secrets/mtls_internal_api_key",
-              "--ssl-ca-certs", "/run/secrets/mtls_ca", "--ssl-cert-reqs", "2"]
+    command: ["python", "-m", "privacygate.mtls_server", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--ssl-certfile", "/run/secrets/mtls_internal_api_server_cert", "--ssl-keyfile", "/run/secrets/mtls_internal_api_server_key",
+              "--ssl-ca-certs", "/run/secrets/mtls_client_ca_internal_api", "--ssl-cert-reqs", "2"]
     environment:
       <<: *mtls_client
-      MTLS_CERT_FILE: /run/secrets/mtls_internal_api_cert
-      MTLS_KEY_FILE: /run/secrets/mtls_internal_api_key
+      MTLS_CERT_FILE: /run/secrets/mtls_internal_api_client_cert
+      MTLS_KEY_FILE: /run/secrets/mtls_internal_api_client_key
+      MTLS_PEER_POLICY: internal-api
       TRANSFER_API_URL: https://transfer-api:8000
-    secrets: [mtls_ca, mtls_internal_api_cert, mtls_internal_api_key]
+    secrets: [mtls_server_ca, mtls_client_ca_internal_api,
+              mtls_internal_api_server_cert, mtls_internal_api_server_key,
+              mtls_internal_api_client_cert, mtls_internal_api_client_key]
 
   transfer-api:
-    command: ["uvicorn", "ieum.transfer:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log",
-              "--ssl-certfile", "/run/secrets/mtls_transfer_api_cert", "--ssl-keyfile", "/run/secrets/mtls_transfer_api_key",
-              "--ssl-ca-certs", "/run/secrets/mtls_ca", "--ssl-cert-reqs", "2"]
+    command: ["python", "-m", "privacygate.mtls_server", "ieum.transfer:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log",
+              "--ssl-certfile", "/run/secrets/mtls_transfer_api_server_cert", "--ssl-keyfile", "/run/secrets/mtls_transfer_api_server_key",
+              "--ssl-ca-certs", "/run/secrets/mtls_client_ca_transfer_api", "--ssl-cert-reqs", "2"]
     environment:
       <<: *mtls_client
-      MTLS_CERT_FILE: /run/secrets/mtls_transfer_api_cert
-      MTLS_KEY_FILE: /run/secrets/mtls_transfer_api_key
+      MTLS_CERT_FILE: /run/secrets/mtls_transfer_api_client_cert
+      MTLS_KEY_FILE: /run/secrets/mtls_transfer_api_client_key
+      MTLS_PEER_POLICY: transfer-api
       INTERNAL_API_URL: https://internal-api:8000
-    secrets: [mtls_ca, mtls_transfer_api_cert, mtls_transfer_api_key]
+    secrets: [mtls_server_ca, mtls_client_ca_transfer_api,
+              mtls_transfer_api_server_cert, mtls_transfer_api_server_key,
+              mtls_transfer_api_client_cert, mtls_transfer_api_client_key]
 
   external-api:
     environment:
       <<: *mtls_client
-      MTLS_CERT_FILE: /run/secrets/mtls_external_api_cert
-      MTLS_KEY_FILE: /run/secrets/mtls_external_api_key
+      MTLS_CERT_FILE: /run/secrets/mtls_external_api_client_cert
+      MTLS_KEY_FILE: /run/secrets/mtls_external_api_client_key
       TRANSFER_API_URL: https://transfer-api:8000
-    secrets: [mtls_ca, mtls_external_api_cert, mtls_external_api_key]
+    secrets: [mtls_server_ca, mtls_external_api_client_cert, mtls_external_api_client_key]
 
 secrets:
-  mtls_ca:                 { file: ./infra/secrets/mtls/ca.pem }
-  mtls_internal_api_cert:  { file: ./infra/secrets/mtls/internal-api.pem }
-  mtls_internal_api_key:   { file: ./infra/secrets/mtls/internal-api.key }
-  mtls_transfer_api_cert:  { file: ./infra/secrets/mtls/transfer-api.pem }
-  mtls_transfer_api_key:   { file: ./infra/secrets/mtls/transfer-api.key }
-  mtls_external_api_cert:  { file: ./infra/secrets/mtls/external-api.pem }
-  mtls_external_api_key:   { file: ./infra/secrets/mtls/external-api.key }
-  mtls_internal_web_cert:  { file: ./infra/secrets/mtls/internal-web.pem }
-  mtls_internal_web_key:   { file: ./infra/secrets/mtls/internal-web.key }
+  mtls_server_ca:                 { file: ./infra/secrets/mtls/server-ca.pem }
+  mtls_client_ca_internal_api:    { file: ./infra/secrets/mtls/client-ca-internal-api.pem }
+  mtls_client_ca_transfer_api:    { file: ./infra/secrets/mtls/client-ca-transfer-api.pem }
+  mtls_internal_api_server_cert:  { file: ./infra/secrets/mtls/internal-api.server.pem }
+  mtls_internal_api_server_key:   { file: ./infra/secrets/mtls/internal-api.server.key }
+  mtls_internal_api_client_cert:  { file: ./infra/secrets/mtls/internal-api.client.pem }
+  mtls_internal_api_client_key:   { file: ./infra/secrets/mtls/internal-api.client.key }
+  mtls_transfer_api_server_cert:  { file: ./infra/secrets/mtls/transfer-api.server.pem }
+  mtls_transfer_api_server_key:   { file: ./infra/secrets/mtls/transfer-api.server.key }
+  mtls_transfer_api_client_cert:  { file: ./infra/secrets/mtls/transfer-api.client.pem }
+  mtls_transfer_api_client_key:   { file: ./infra/secrets/mtls/transfer-api.client.key }
+  mtls_external_api_client_cert:  { file: ./infra/secrets/mtls/external-api.client.pem }
+  mtls_external_api_client_key:   { file: ./infra/secrets/mtls/external-api.client.key }
+  mtls_internal_web_client_cert:  { file: ./infra/secrets/mtls/internal-web.client.pem }
+  mtls_internal_web_client_key:   { file: ./infra/secrets/mtls/internal-web.client.key }

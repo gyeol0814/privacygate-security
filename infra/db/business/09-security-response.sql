@@ -5,7 +5,7 @@
 CREATE TABLE IF NOT EXISTS security_signals (
     id          bigserial PRIMARY KEY,
     user_id     uuid NOT NULL,
-    kind        text NOT NULL CHECK (kind IN ('role_denied', 'approval_mismatch')),
+    kind        text NOT NULL CHECK (kind IN ('role_denied', 'approval_mismatch', 'download_token_misuse')),
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS security_signals_user_idx ON security_signals (user_id, kind, created_at DESC);
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS account_locks (
 -- 회원 이름·연락처·파일 내용은 넣지 않는다 (계정 id, 직원·회원 코드, 사유 코드만)
 CREATE TABLE IF NOT EXISTS security_incidents (
     incident_id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    kind               text NOT NULL CHECK (kind IN ('unauthorized_export', 'approval_mismatch', 'repeated_denials')),
+    kind               text NOT NULL CHECK (kind IN ('unauthorized_export', 'approval_mismatch', 'repeated_denials', 'download_token_misuse')),
     severity           text NOT NULL CHECK (severity IN ('high', 'medium')),
     subject_user_id    uuid,                                   -- 대상 계정 (Keycloak sub). 탈퇴 후에도 남도록 FK 없음
     subject_code       text CHECK (char_length(subject_code) <= 16),

@@ -86,18 +86,28 @@ python -m unittest discover -s tests -v   # 실행 환경 시험은 PyYAML 필�
 - 이 레포를 고치면 내부·외부 담당 모두 PR 리뷰한다.
 - `.env`, `infra/secrets/` 는 절대 커밋하지 않는다. 커밋 전 `git status` 확인.
 
-## 서비스 간 mTLS (선택)
-internal-api·transfer-api 가 사설 CA 가 서명한 클라이언트 인증서가 있는 연결만 받는다. 서비스 토큰 검사는 그대로 유지한다.
+## 서비스 간 mTLS + 호출자 고정 (선택)
+"인증서가 유효하면 누구든 연결"이 아니라 **정해진 호출자만** 연결한다.
+- TLS 단계: CA 3개 — `server-ca`(서버 인증서), `client-ca-internal-api`(internal-web·transfer-api 만 서명), `client-ca-transfer-api`(internal-api·external-api 만 서명). 서버마다 자기 클라이언트 CA 만 믿으므로 external-api 인증서로 internal-api 에 붙거나, 서버 인증서를 클라이언트로 쓰면 핸드셰이크에서 끊긴다. 서버 인증서 SAN 은 서비스 이름뿐(localhost 없음).
+- 앱 단계: 같은 CA 안의 두 호출자는 인증서 CN 으로 경로를 나눈다 (`privacygate/mtls_server.py`, `MTLS_PEER_POLICY`). transfer-api: `/api/internal/*` ← external-api 만, 나머지 ← internal-api 만. internal-api: `/api/internal/*` ← transfer-api 만, 나머지 ← internal-web 만. 어긋나면 403 + 감사(`mtls_peer_not_allowed`, Wazuh 100178).
+- 그 위에 서비스 토큰(Keycloak client credentials) 검사가 그대로 이어진다.
 ```bash
-./infra/scripts/mtls-certs.sh          # 인증서 생성 (infra/secrets/mtls, Git 제외). 교체: mtls-certs.sh rotate
+./infra/scripts/mtls-certs.sh          # 인증서 생성 (infra/secrets/mtls, Git 제외). 구성 변경·교체: mtls-certs.sh rotate
 ./infra/scripts/mtls-certs.sh enable   # 보조 스크립트가 compose.mtls.yaml 을 함께 쓰도록 표시
-# composeArgs 끝(외부 overlay 뒤)에 -f ../privacygate/compose.mtls.yaml 추가 → up -d
-./infra/scripts/mtls-check.sh          # 각 경로: 내 인증서 → 연결, 인증서 없음·평문 HTTP → 차단
+# composeArgs 끝에 -f ../privacygate/compose.mtls.yaml 추가 → up -d --build internal-api transfer-api external-api
+./infra/scripts/mtls-check.sh          # 정상 호출자 통과 / 인증서 없음·평문·위조 CA·서버 인증서·다른 서비스 인증서·남의 경로 → 차단
 ```
 끄기: composeArgs 에서 빼고 `mtls-certs.sh disable` → `up -d`.
 
-## 감사 로그 무결성
-`./infra/scripts/audit-verify.sh` — 서비스별 감사 파일의 해시 체인을 검사 (수정·삭제·순서 변경·누락 → Wazuh 100160).
+## 감사 로그 무결성 (해시 체인 + 앵커)
+- 파일: 각 줄 `seq·prev_hash·hash`(SHA-256 체인), 0640. DB `audit_log`: 수정·삭제·TRUNCATE 트리거 차단. 같은 줄이 Wazuh 로도 실시간 수집된다.
+- 앵커: 키 없는 체인은 "고친 뒤 뒤 해시 전부 재계산"하면 다시 맞으므로, `audit-verify.sh` 가 검사할 때마다 파일별 마지막 (seq, hash) 를 DB `audit_anchors`(추가만 가능, 소유자도 수정·삭제 불가)에 남기고 다음 검사에서 대조한다 → 재계산·잘라내기·통째 교체 탐지 (Wazuh 100162).
+- `./infra/scripts/audit-verify.sh` 체인+앵커 검사 (주기 실행 권장, 예: 10분), `./infra/scripts/audit-tamper-lab.sh` 사본으로 위조 실습.
+- 정당한 초기화 표시(운영자만): `INSERT INTO audit_anchor_resets(file, reason) VALUES ('transfer-api.json', '사유');` (db_owner)
+
+## 2차 보강 공격 시험 (방어별 A~F)
+`infra/scripts/hardening/` — 토큰 재사용·동의 철회 후 접근·파일 변조·유효하지 않은 서비스 인증서·감사 로그 위조·기존 ①② 를 각각 공격하고 **차단·탐지·대응·복구**를 증거로 남긴다. 매트릭스와 절차는 [hardening/README.md](infra/scripts/hardening/README.md).
+baseline(취약 비교 버전)은 인터넷에 공개하지 않는다: `run-mode.sh baseline` 은 Funnel 공개 중이면 거부, `funnel.sh up` 은 baseline 서비스가 있으면 거부. baseline 시연은 `funnel.sh lab`(tailnet 전용).
 
 ## 최종 보안 비교 시연
 

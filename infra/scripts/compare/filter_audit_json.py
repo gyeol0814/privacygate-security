@@ -3,7 +3,13 @@ import glob, json, sys
 from datetime import datetime
 since = datetime.fromisoformat(sys.argv[1])
 for path in sorted(glob.glob('/var/log/matchmaking/*.json')):
-    with open(path, encoding='utf-8') as f:
+    if '/lab-' in path:   # 시나리오 E 실습 사본은 제외
+        continue
+    try:
+        f = open(path, encoding='utf-8')
+    except OSError:       # 다른 서비스 계정 파일(0640)은 읽지 못할 수 있다
+        continue
+    with f:
         for line in f:
             try:
                 e = json.loads(line); ts = datetime.fromisoformat(e['ts'].replace('Z', '+00:00'))

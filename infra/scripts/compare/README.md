@@ -23,6 +23,8 @@ baseline은 공격 ①②가 노리는 통제 2개만 끈다. 로그인·세션�
 
 ## 두 PC 시연 (Tailscale Funnel)
 
+> **2차부터: baseline 은 인터넷에 공개하지 않는다.** `run-mode.sh baseline` 은 Funnel 공개 중이면 거부하고, `funnel.sh up` 은 baseline 으로 도는 서비스가 있으면 거부한다. baseline 시연 전 `./infra/scripts/funnel.sh lab`(같은 주소를 tailnet 전용으로)으로 바꾸고, 공격 ② PC 도 Tailscale 에 로그인해 접속한다. 1차(중간) 시연 때는 Funnel 공개 상태였다. enforce 로 돌아온 뒤 필요하면 `funnel.sh up`.
+
 서버는 컴퓨터 1(Mac) 한 대, 공격 ①은 Mac(또는 tailnet 직원 PC)의 counselor_a 탭, 공격 ②는 **외부 PC(Windows, Tailscale 없음)** 브라우저에서 Funnel 공개 주소(`https://<이름>.<tailnet>.ts.net`)로 로그인한 member_001 탭에서 실행한다. 설정은 `../../funnel/README.md`. `.env` 에 `KC_ADMIN_URL` 이 있으면 아래 스크립트들이 `compose.funnel.yaml` 을 자동으로 함께 쓴다.
 
 시연 전에 외부 PC 에서 `check-exposure.ps1` 로 네트워크 분리 증거(`exposure-<시각>.csv`)를 남기고 `evidence/` 로 옮긴다. 공격 ②의 Console 코드는 그대로 쓰되, 외부 PC 브라우저의 회원 탭에서 실행한다.
@@ -69,7 +71,8 @@ docker run --rm --privileged alpine sysctl -w vm.max_map_count=262144
 privacygate 폴더에서 실행한다.
 
 ```bash
-./infra/scripts/compare/run-mode.sh baseline     # 마지막 줄의 since 시각을 복사
+./infra/scripts/funnel.sh lab                     # 인터넷 공개 끄고 tailnet 전용 (baseline 안전장치)
+./infra/scripts/compare/run-mode.sh baseline     # 마지막 줄의 since 시각을 복사 (Funnel 공개 중이면 거부)
 ```
 
 1. counselor_a 탭(https://localhost:8080)에서 Cmd+Shift+R로 새로고침한 뒤 Console(Cmd+Option+J)을 연다. `attack-console.js`의 **공격 ①** 블록을 붙여 넣고 실행한다. 출력된 `file_id`를 복사한다.
