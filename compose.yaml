@@ -94,13 +94,13 @@ services:
     restart: "no"
 
   internal-api:
-    build:
+    build: &internal_api_build
       context: ../matchmaking-internal/internal-api
       additional_contexts:
         privacygate: .
     environment:
       <<: *oidc_discovery
-      DATABASE_URL: postgresql://app_user:${BUSINESS_DB_APP_PASSWORD:?}@business-db:5432/matchmaking_business
+      DATABASE_URL: &business_app_db postgresql://app_user:${BUSINESS_DB_APP_PASSWORD:?}@business-db:5432/matchmaking_business
       OIDC_CLIENT_ID: internal-web
       OIDC_CLIENT_SECRET: ${INTERNAL_WEB_CLIENT_SECRET:?}
       APP_BASE_URL: ${INTERNAL_BASE_URL:-https://localhost:8080}
@@ -148,12 +148,55 @@ services:
     volumes:
       - ./infra/db/business:/docker-entrypoint-initdb.d:ro
       - business-db-data:/var/lib/postgresql/data
-    networks: [business-net]
+    networks: [business-net, audit-anchor-net]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U db_owner -d matchmaking_business"]
       interval: 5s
       timeout: 3s
       retries: 20
+
+  audit-verifier: &audit_verifier
+    build: *internal_api_build
+    # 감사 파일 소유자 UID와 기존 수동 검사 결과의 그룹(root).
+    user: "10001:0"
+    init: true
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        trap 'exit 0' TERM INT
+        while true; do
+          sleep 600 &
+          interval=$$!
+          python /opt/audit-verify.py || echo "audit-verify.py exited with status $$?" >&2
+          wait "$$interval"
+        done
+    environment: &audit_verifier_env
+      DATABASE_URL: *business_app_db
+      AUDIT_ANCHOR: "1"
+      AUDIT_FILES: internal-api
+      PGCONNECT_TIMEOUT: "5"
+    volumes:
+      - audit-logs:/var/log/matchmaking
+      - ./infra/scripts/audit-verify.py:/opt/audit-verify.py:ro
+    networks: [audit-anchor-net]
+    depends_on:
+      internal-api: { condition: service_started }
+      business-db: { condition: service_healthy }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  audit-verifier-external:
+    <<: *audit_verifier
+    profiles: [external]
+    environment:
+      <<: *audit_verifier_env
+      AUDIT_FILES: transfer-api,external-api
+    depends_on:
+      transfer-api: { condition: service_started }
+      external-api: { condition: service_started }
+      business-db: { condition: service_healthy }
 
   # ---------- 중계 영역 (../matchmaking-external/transfer-api) ----------
   transfer-api:
@@ -240,6 +283,7 @@ networks:
   public-auth: {}
   # 문서에 정한 3개 망
   business-net:      { internal: true }   # internal-api ↔ business-db
+  audit-anchor-net:  { internal: true }   # 감사 검증기 ↔ business-db
   transfer-net:      { internal: true }   # internal-api ↔ transfer-api
   external-net:      { internal: true }   # external-web ↔ external-api
   # 보조 망 (서비스 쌍마다 하나)

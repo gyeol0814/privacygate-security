@@ -1,4 +1,4 @@
-"""감사 로그 해시 체인 검사 (internal-api 컨테이너 안에서 root 로 실행). audit-verify.sh 가 부른다.
+"""감사 로그 해시 체인 검사. Compose 검증기와 수동 검사(audit-verify.sh)가 사용한다.
 
 - /var/log/matchmaking/{internal-api,transfer-api,external-api}.json 의 체인을 검사한다 (수정·삭제·순서 변경·누락).
 - 결과를 같은 폴더의 audit-verifier.json 에 한 줄로 남긴다 → Wazuh 규칙 100160(체인 손상)·100161(파일 없음/수집 중단 의심)·
@@ -7,16 +7,20 @@
   AUDIT_ANCHOR=0 이면 앵커를 쓰지 않는다. 정당한 초기화는 db_owner 로 audit_anchor_resets 에 한 줄 넣는다 (docs 참고).
 - 회원 정보는 다루지 않는다 (줄 번호·일련번호·문제 종류만 출력).
 """
+import fcntl
 import json
 import os
+import re
+import shutil
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from privacygate.audit import POLICY_VERSION, anchor_problems, latest_point, verify_chain
 
 DIR = os.environ.get("AUDIT_DIR", "/var/log/matchmaking")
-import re
+RESULT_PATH = os.path.join(DIR, "audit-verifier.json")
 # 검사 대상 (기본 세 서비스). 시나리오 E 실습은 AUDIT_FILES=lab-xxxx 로 사본만 검사한다 (사본은 Wazuh 수집 대상 아님)
 SERVICES = tuple(n for n in os.environ.get("AUDIT_FILES", "internal-api,transfer-api,external-api").split(",")
                  if re.fullmatch(r"[a-z-]{1,26}", n))
@@ -41,6 +45,22 @@ class Anchors:
         self.conn.execute("INSERT INTO audit_anchors (file, seq, hash) VALUES (%s, %s, %s)", (file, seq, digest))
 
 
+def adopt_legacy_result():
+    # 수동 검사가 root 로 만든 결과 파일의 내용을 보존하며 서비스 계정으로 이어 쓴다.
+    if not os.path.isfile(RESULT_PATH) or os.access(RESULT_PATH, os.W_OK):
+        return
+    with open(RESULT_PATH, "rb") as previous:
+        with tempfile.NamedTemporaryFile(dir=DIR, delete=False) as replacement:
+            try:
+                shutil.copyfileobj(previous, replacement)
+                os.fchmod(replacement.fileno(), 0o640)
+                replacement.close()
+                os.replace(replacement.name, RESULT_PATH)
+            finally:
+                if os.path.exists(replacement.name):
+                    os.unlink(replacement.name)
+
+
 def emit(result, reason, target, detail=""):
     event = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "service": "audit-verifier",
              "trace_id": uuid.uuid4().hex, "actor": "system", "role": None, "action": "audit.chain_verify",
@@ -48,9 +68,16 @@ def emit(result, reason, target, detail=""):
              "policy_version": POLICY_VERSION}
     if detail:
         event["detail"] = detail[:120]
-    fd = os.open(os.path.join(DIR, "audit-verifier.json"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+    # 내부·외부 검증기와 수동 검사가 공유하는 결과 파일의 교체/추가를 직렬화한다.
+    directory = os.open(DIR, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        adopt_legacy_result()
+        fd = os.open(RESULT_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+    finally:
+        os.close(directory)
 
 
 bad = 0

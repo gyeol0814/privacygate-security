@@ -29,7 +29,35 @@ class ComposeIsolation(unittest.TestCase):
         for db, owner in (("business-db", "internal-api"), ("transfer-db", "transfer-api")):
             for name in self.nets:
                 if name not in (db, owner):
-                    self.assertFalse(self.shared(db, name), f"{db}↔{name}")
+                    allowed = ({"audit-anchor-net"} if db == "business-db"
+                               and name in ("audit-verifier", "audit-verifier-external") else set())
+                    self.assertEqual(self.shared(db, name), allowed, f"{db}↔{name}")
+
+    def test_audit_verifier_uses_only_private_anchor_network(self):
+        services = self.doc["services"]
+        for name in ("audit-verifier", "audit-verifier-external"):
+            with self.subTest(service=name):
+                svc = services[name]
+                self.assertEqual(self.nets[name], {"audit-anchor-net"})
+                self.assertFalse(svc.get("ports"))
+                self.assertIn("audit-logs:/var/log/matchmaking", svc["volumes"])
+                self.assertEqual(svc["environment"]["DATABASE_URL"], services["internal-api"]["environment"]["DATABASE_URL"])
+                self.assertEqual(svc["environment"]["AUDIT_ANCHOR"], "1")
+                self.assertTrue(svc["read_only"])
+                self.assertEqual(svc["cap_drop"], ["ALL"])
+                self.assertIn("no-new-privileges:true", svc["security_opt"])
+                self.assertEqual(svc["restart"], "unless-stopped")
+
+    def test_audit_verifiers_monitor_their_profile(self):
+        services = self.doc["services"]
+        internal = services["audit-verifier"]
+        external = services["audit-verifier-external"]
+        self.assertFalse(internal.get("profiles"))
+        self.assertEqual(internal["environment"]["AUDIT_FILES"], "internal-api")
+        self.assertEqual(set(internal["depends_on"]), {"internal-api", "business-db"})
+        self.assertEqual(external["profiles"], ["external"])
+        self.assertEqual(external["environment"]["AUDIT_FILES"], "transfer-api,external-api")
+        self.assertEqual(set(external["depends_on"]), {"transfer-api", "external-api", "business-db"})
 
     def test_named_networks(self):
         self.assertEqual(self.shared("internal-api", "business-db"), {"business-net"})

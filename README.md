@@ -102,7 +102,7 @@ python -m unittest discover -s tests -v   # 실행 환경 시험은 PyYAML 필�
 ## 감사 로그 무결성 (해시 체인 + 앵커)
 - 파일: 각 줄 `seq·prev_hash·hash`(SHA-256 체인), 0640. DB `audit_log`: 수정·삭제·TRUNCATE 트리거 차단. 같은 줄이 Wazuh 로도 실시간 수집된다.
 - 앵커: 키 없는 체인은 "고친 뒤 뒤 해시 전부 재계산"하면 다시 맞으므로, `audit-verify.sh` 가 검사할 때마다 파일별 마지막 (seq, hash) 를 DB `audit_anchors`(추가만 가능, 소유자도 수정·삭제 불가)에 남기고 다음 검사에서 대조한다 → 재계산·잘라내기·통째 교체 탐지 (Wazuh 100162).
-- `./infra/scripts/audit-verify.sh` 체인+앵커 검사 (주기 실행 권장, 예: 10분), `./infra/scripts/audit-tamper-lab.sh` 사본으로 위조 실습.
+- Compose의 `audit-verifier`가 내부 API를 10분마다 검사한다. `--profile external`에서는 `audit-verifier-external`도 실행되어 중계·외부 API를 검사한다. 수동 검사는 `./infra/scripts/audit-verify.sh`, 사본 실습은 `./infra/scripts/audit-tamper-lab.sh`.
 - 정당한 초기화 표시(운영자만): `INSERT INTO audit_anchor_resets(file, reason) VALUES ('transfer-api.json', '사유');` (db_owner)
 
 ## 2차 보강 공격 시험 (방어별 A~F)

@@ -43,14 +43,33 @@ sys.exit(0 if any((d.get("AllowFunnel") or {}).values()) else 1)' && return 0 ||
   "$TS" funnel status 2>/dev/null | grep -qi "funnel on"
 }
 
-# baseline 으로 도는 서비스가 있는지 (docker 가 없거나 스택이 꺼져 있으면 아니라고 본다)
-baseline_running() {
-  local here; here="$(cd "$(dirname "$0")" && pwd)"
-  ( source "$here/compare/_compose.sh" 2>/dev/null || exit 1
-    for s in internal-api transfer-api external-api; do
-      [ "$(pg_compose exec -T "$s" printenv GATE_MODE 2>/dev/null || true)" = baseline ] && exit 0
-    done
-    exit 1 )
+# Compose 파일이나 현재 셸 설정 대신 실행 중인 컨테이너를 확인한다.
+require_no_baseline() {
+  local containers id service package_dir
+  package_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../src" && pwd) || return 1
+  containers=$(docker ps --filter label=com.docker.compose.service \
+    --format '{{.ID}} {{.Label "com.docker.compose.service"}}') || return 1
+  while read -r id service; do
+    case "$service" in internal-api|transfer-api|external-api) ;; *) continue ;; esac
+    # 다른 환경변수는 출력하지 않고 모드 값만 구조화해서 앱과 같은 함수로 판정한다.
+    if ! docker inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "GATE_MODE"}}{{println (json .)}}{{end}}{{end}}' "$id" |
+      PYTHONPATH="$package_dir" python3 -c '
+import json
+import sys
+from privacygate.gate_mode import is_baseline
+
+entries = [json.loads(line) for line in sys.stdin if line.strip()]
+env = dict(entry.split("=", 1) for entry in entries)
+try:
+    safe = len(entries) <= 1 and not is_baseline(env)
+except RuntimeError:
+    safe = False
+sys.exit(0 if safe else 1)
+'; then
+      echo "$service: 공개 가능한 보안 모드를 확인하지 못했습니다." >&2
+      return 1
+    fi
+  done <<< "$containers"
 }
 
 case "${1:-}" in
@@ -65,8 +84,8 @@ EXTERNAL_BASE_URL=https://$h
 EOF
     ;;
   up)
-    if [ "${ALLOW_BASELINE_PUBLIC:-}" != "yes" ] && baseline_running; then
-      echo "⛔ baseline(취약 비교 버전)으로 도는 서비스가 있어 인터넷 공개를 거부합니다." >&2
+    if ! require_no_baseline; then
+      echo "⛔ baseline 서비스가 없음을 확인할 수 없어 인터넷 공개를 거부합니다." >&2
       echo "   먼저 ./infra/scripts/compare/run-mode.sh enforce, 또는 tailnet 전용으로: $0 lab" >&2
       exit 1
     fi
